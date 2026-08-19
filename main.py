@@ -18,7 +18,7 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 music_queues = {}
 
-# 高速化とYouTubeのブロック回避（クライアント偽装）のための設定
+# クッキー対応およびYouTubeのブロック回避のための設定
 YDL_OPTIONS = {
     'format': 'bestaudio/best',
     'noplaylist': False,
@@ -26,7 +26,8 @@ YDL_OPTIONS = {
     'extract_flat': True,
     'quiet': True,
     'ignoreerrors': True,
-    'extractor_args': {'youtube': {'player_client': ['tv', 'web_safari']}},
+    'cookiefile': 'cookies.txt',  # クッキーファイルの指定
+    'extractor_args': {'youtube': {'player_client': ['web']}},
 }
 
 YDL_STREAM_OPTIONS = {
@@ -34,7 +35,8 @@ YDL_STREAM_OPTIONS = {
     'noplaylist': True,
     'quiet': True,
     'no_warnings': True,
-    'extractor_args': {'youtube': {'player_client': ['tv', 'web_safari']}},
+    'cookiefile': 'cookies.txt',  # クッキーファイルの指定
+    'extractor_args': {'youtube': {'player_client': ['web']}},
 }
 
 # FFmpegの切断エラー（終了コード8など）を防ぐためのオプション
@@ -45,7 +47,6 @@ FFMPEG_OPTIONS = {
 
 def get_guild_state(guild_id):
     if guild_id not in music_queues:
-        # listの代わりに deque を使用して大量キューに対応
         music_queues[guild_id] = {'queue': deque(), 'current': None}
     return music_queues[guild_id]
 
@@ -62,14 +63,13 @@ async def ensure_voice(ctx):
     return ctx.voice_client
 
 async def play_next(guild_id, voice_client, channel):
-    """ctxに依存しないよう修正した安全な自動再生関数"""
+    """安全な自動再生関数"""
     state = get_guild_state(guild_id)
     
     if not voice_client or not voice_client.is_connected():
         return
 
     if state['queue']:
-        # popleft() は要素数に関わらず O(1) で非常に高速
         next_item = state['queue'].popleft()
         state['current'] = next_item
 
@@ -99,7 +99,6 @@ async def play_next(guild_id, voice_client, channel):
 async def on_ready():
     print(f'Logged in as {bot.user.name} (ID: {bot.user.id})')
     
-    # 起動時に前回の残留VC接続が残っている場合は強制切断する
     for guild in bot.guilds:
         if guild.voice_client:
             try:
@@ -112,15 +111,13 @@ async def on_ready():
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    # Bot自身のVoiceClientを取得
     voice_client = member.guild.voice_client
     if voice_client and voice_client.channel:
-        # BOT以外が誰もいなくなったら退出
         members = [m for m in voice_client.channel.members if not m.bot]
         if len(members) == 0:
             await asyncio.sleep(5) 
             if len([m for m in voice_client.channel.members if not m.bot]) == 0:
-                music_queues.pop(member.guild.id, None) # メモリ解放
+                music_queues.pop(member.guild.id, None)
                 await voice_client.disconnect()
 
 @bot.command(name='mp')
@@ -146,7 +143,6 @@ async def mp(ctx, url: str, mode: str = None):
         else:
             new_items.append({'url': url, 'title': info.get('title', '動画')})
         
-        # deque にまとめて追加
         state['queue'].extend(new_items)
         
         if not voice_client.is_playing():
@@ -167,8 +163,8 @@ async def mstop(ctx):
     state['queue'].clear()
     state['current'] = None
     if ctx.voice_client:
-        ctx.voice_client.stop()          # awaitを削除してNoneTypeエラーを解消
-        await ctx.voice_client.disconnect() # 切断にはawaitが必要
+        ctx.voice_client.stop()
+        await ctx.voice_client.disconnect()
         await ctx.send("再生を停止し、退出しました。")
     else:
         await ctx.send("Botはボイスチャンネルにいません。")
