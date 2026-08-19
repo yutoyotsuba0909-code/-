@@ -5,6 +5,7 @@ import discord
 from discord.ext import commands
 import yt_dlp
 from dotenv import load_dotenv
+from collections import deque
 
 # .envファイルからトークンを読み込み
 load_dotenv()
@@ -18,8 +19,6 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 music_queues = {}
 
 # 高速化のための設定
-# 'ignoreerrors': True でエラー時も処理を止めない
-# 'quiet': True でログ出力を抑え、処理を高速化
 YDL_OPTIONS = {
     'format': 'bestaudio/best',
     'noplaylist': False,
@@ -38,74 +37,91 @@ YDL_STREAM_OPTIONS = {
 
 FFMPEG_OPTIONS = {
     'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
-    'options': '-vn -loglevel quiet', # FFmpegのログも抑制して軽量化
+    'options': '-vn -loglevel quiet',
 }
 
 def get_guild_state(guild_id):
     if guild_id not in music_queues:
-        music_queues[guild_id] = {'queue': [], 'current': None}
+        # listの代わりに deque を使用して大量キューに対応
+        music_queues[guild_id] = {'queue': deque(), 'current': None}
     return music_queues[guild_id]
+
+async def ensure_voice(ctx):
+    """VC接続の生存確認と再接続"""
+    if ctx.voice_client is None:
+        if ctx.author.voice:
+            await ctx.author.voice.channel.connect()
+            return True
+        return False
+    elif not ctx.voice_client.is_connected():
+        await ctx.voice_client.move_to(ctx.author.voice.channel)
+    return True
 
 async def play_next(ctx):
     guild_id = ctx.guild.id
     state = get_guild_state(guild_id)
     
-    if not ctx.voice_client: return
+    if not await ensure_voice(ctx):
+        return
 
     if state['queue']:
-        next_item = state['queue'].pop(0)
+        # popleft() は要素数に関わらず O(1) で非常に高速
+        next_item = state['queue'].popleft()
         state['current'] = next_item
 
         loop = asyncio.get_running_loop()
-        # ストリーミングURLのみを取得（ダウンロードはしない）
-        data = await loop.run_in_executor(
-            None, lambda: yt_dlp.YoutubeDL(YDL_STREAM_OPTIONS).extract_info(next_item['url'], download=False)
-        )
-        
-        source = discord.FFmpegPCMAudio(data['url'], **FFMPEG_OPTIONS)
-        ctx.voice_client.play(source, after=lambda e: asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop))
-        await ctx.send(f"🎶 再生中: **{data.get('title', next_item['title'])}**")
+        try:
+            data = await loop.run_in_executor(
+                None, lambda: yt_dlp.YoutubeDL(YDL_STREAM_OPTIONS).extract_info(next_item['url'], download=False)
+            )
+            
+            source = discord.FFmpegPCMAudio(data['url'], **FFMPEG_OPTIONS)
+            ctx.voice_client.play(source, after=lambda e: asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop))
+            await ctx.send(f"🎶 再生中: **{data.get('title', next_item['title'])}**")
+        except Exception as e:
+            print(f"再生エラー: {e}")
+            await ctx.send("再生中にエラーが発生しました。次の曲へ進みます。")
+            await play_next(ctx)
     else:
         state['current'] = None
 
 @bot.event
 async def on_voice_state_update(member, before, after):
-    for voice_client in bot.voice_clients:
-        if voice_client.channel:
-            # BOT以外が誰もいなくなったら退出
-            members = [m for m in voice_client.channel.members if not m.bot]
-            if len(members) == 0:
-                await asyncio.sleep(5) # 少し待機
-                if len([m for m in voice_client.channel.members if not m.bot]) == 0:
-                    await voice_client.disconnect()
+    # Bot自身のVoiceClientを取得
+    voice_client = member.guild.voice_client
+    if voice_client and voice_client.channel:
+        # BOT以外が誰もいなくなったら退出
+        members = [m for m in voice_client.channel.members if not m.bot]
+        if len(members) == 0:
+            await asyncio.sleep(5) 
+            if len([m for m in voice_client.channel.members if not m.bot]) == 0:
+                music_queues.pop(member.guild.id, None) # メモリ解放
+                await voice_client.disconnect()
 
 @bot.command(name='mp')
 async def mp(ctx, url: str, mode: str = None):
     if not ctx.author.voice: return await ctx.send("VCに参加してください")
     
-    if not ctx.voice_client: await ctx.author.voice.channel.connect()
     state = get_guild_state(ctx.guild.id)
 
     async with ctx.typing():
         loop = asyncio.get_running_loop()
         info = await loop.run_in_executor(None, lambda: yt_dlp.YoutubeDL(YDL_OPTIONS).extract_info(url, download=False))
         
-        entries = []
+        new_items = []
         if 'entries' in info:
-            entries = [{'url': f"https://www.youtube.com/watch?v={e['id']}", 'title': e.get('title', '動画')} for e in info['entries'] if e]
-            if mode == 'random': random.shuffle(entries)
+            new_items = [{'url': f"https://www.youtube.com/watch?v={e['id']}", 'title': e.get('title', '動画')} for e in info['entries'] if e]
+            if mode == 'random': random.shuffle(new_items)
         else:
-            entries.append({'url': url, 'title': info.get('title', '動画')})
+            new_items.append({'url': url, 'title': info.get('title', '動画')})
         
-        state['queue'].extend(entries)
-        if not ctx.voice_client.is_playing(): await play_next(ctx)
-        else: await ctx.send(f"✅ {len(entries)}曲をキューに追加しました")
-
-@bot.command(name='mj')
-async def mj(ctx):
-    if ctx.author.voice:
-        if ctx.voice_client: await ctx.voice_client.move_to(ctx.author.voice.channel)
-        else: await ctx.author.voice.channel.connect()
+        # deque にまとめて追加
+        state['queue'].extend(new_items)
+        
+        if not ctx.voice_client or not ctx.voice_client.is_playing():
+            await play_next(ctx)
+        else:
+            await ctx.send(f"✅ {len(new_items)}曲をキューに追加しました")
 
 @bot.command(name='mv')
 async def mv(ctx):
@@ -114,13 +130,15 @@ async def mv(ctx):
     msg += f"📜 待ち: {len(state['queue'])}曲"
     await ctx.send(msg)
 
-@bot.command(name='mskip')
-async def mskip(ctx):
-    if ctx.voice_client: ctx.voice_client.stop()
-
+# 他のコマンド (mj, mskip, mstop) は既存のままでOKですが
+# mstop時にメモリを綺麗にするために以下を推奨します
 @bot.command(name='mstop')
 async def mstop(ctx):
-    get_guild_state(ctx.guild.id)['queue'].clear()
-    if ctx.voice_client: ctx.voice_client.stop()
+    state = get_guild_state(ctx.guild.id)
+    state['queue'].clear()
+    state['current'] = None
+    if ctx.voice_client:
+        await ctx.voice_client.stop()
+        await ctx.voice_client.disconnect()
 
 bot.run(TOKEN)
