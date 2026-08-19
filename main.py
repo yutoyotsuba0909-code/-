@@ -35,8 +35,9 @@ YDL_STREAM_OPTIONS = {
     'no_warnings': True,
 }
 
+# FFmpegの切断エラー（終了コード8など）を防ぐためのオプション
 FFMPEG_OPTIONS = {
-    'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
+    'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -probesize 10M -analyzeduration 0',
     'options': '-vn -loglevel quiet',
 }
 
@@ -50,18 +51,19 @@ async def ensure_voice(ctx):
     """VC接続の生存確認と再接続"""
     if ctx.voice_client is None:
         if ctx.author.voice:
-            await ctx.author.voice.channel.connect()
-            return True
-        return False
+            return await ctx.author.voice.channel.connect()
+        return None
     elif not ctx.voice_client.is_connected():
-        await ctx.voice_client.move_to(ctx.author.voice.channel)
-    return True
+        if ctx.author.voice:
+            await ctx.voice_client.move_to(ctx.author.voice.channel)
+        return ctx.voice_client
+    return ctx.voice_client
 
-async def play_next(ctx):
-    guild_id = ctx.guild.id
+async def play_next(guild_id, voice_client, channel):
+    """ctxに依存しないよう修正した安全な自動再生関数"""
     state = get_guild_state(guild_id)
     
-    if not await ensure_voice(ctx):
+    if not voice_client or not voice_client.is_connected():
         return
 
     if state['queue']:
@@ -76,14 +78,35 @@ async def play_next(ctx):
             )
             
             source = discord.FFmpegPCMAudio(data['url'], **FFMPEG_OPTIONS)
-            ctx.voice_client.play(source, after=lambda e: asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop))
-            await ctx.send(f"🎶 再生中: **{data.get('title', next_item['title'])}**")
+            
+            def after_handler(e):
+                if e:
+                    print(f"Player error: {e}")
+                asyncio.run_coroutine_threadsafe(play_next(guild_id, voice_client, channel), bot.loop)
+
+            voice_client.play(source, after=after_handler)
+            await channel.send(f"🎶 再生中: **{data.get('title', next_item['title'])}**")
         except Exception as e:
             print(f"再生エラー: {e}")
-            await ctx.send("再生中にエラーが発生しました。次の曲へ進みます。")
-            await play_next(ctx)
+            await channel.send("再生中にエラーが発生しました。次の曲へ進みます。")
+            await play_next(guild_id, voice_client, channel)
     else:
         state['current'] = None
+
+@bot.event
+async def on_ready():
+    print(f'Logged in as {bot.user.name} (ID: {bot.user.id})')
+    
+    # 起動時に前回の残留VC接続が残っている場合は強制切断する
+    for guild in bot.guilds:
+        if guild.voice_client:
+            try:
+                await guild.voice_client.disconnect(force=True)
+                print(f"[{guild.name}] 残留していたボイス接続を強制解除しました。")
+            except Exception as e:
+                print(f"[{guild.name}] ボイス切断エラー: {e}")
+
+    print('Bot is ready!')
 
 @bot.event
 async def on_voice_state_update(member, before, after):
@@ -100,8 +123,13 @@ async def on_voice_state_update(member, before, after):
 
 @bot.command(name='mp')
 async def mp(ctx, url: str, mode: str = None):
-    if not ctx.author.voice: return await ctx.send("VCに参加してください")
+    if not ctx.author.voice: 
+        return await ctx.send("VCに参加してください")
     
+    voice_client = await ensure_voice(ctx)
+    if not voice_client:
+        return await ctx.send("ボイスチャンネルに接続できませんでした。")
+
     state = get_guild_state(ctx.guild.id)
 
     async with ctx.typing():
@@ -111,15 +139,16 @@ async def mp(ctx, url: str, mode: str = None):
         new_items = []
         if 'entries' in info:
             new_items = [{'url': f"https://www.youtube.com/watch?v={e['id']}", 'title': e.get('title', '動画')} for e in info['entries'] if e]
-            if mode == 'random': random.shuffle(new_items)
+            if mode == 'random': 
+                random.shuffle(new_items)
         else:
             new_items.append({'url': url, 'title': info.get('title', '動画')})
         
         # deque にまとめて追加
         state['queue'].extend(new_items)
         
-        if not ctx.voice_client or not ctx.voice_client.is_playing():
-            await play_next(ctx)
+        if not voice_client.is_playing():
+            await play_next(ctx.guild.id, voice_client, ctx.channel)
         else:
             await ctx.send(f"✅ {len(new_items)}曲をキューに追加しました")
 
@@ -130,15 +159,16 @@ async def mv(ctx):
     msg += f"📜 待ち: {len(state['queue'])}曲"
     await ctx.send(msg)
 
-# 他のコマンド (mj, mskip, mstop) は既存のままでOKですが
-# mstop時にメモリを綺麗にするために以下を推奨します
 @bot.command(name='mstop')
 async def mstop(ctx):
     state = get_guild_state(ctx.guild.id)
     state['queue'].clear()
     state['current'] = None
     if ctx.voice_client:
-        await ctx.voice_client.stop()
-        await ctx.voice_client.disconnect()
+        ctx.voice_client.stop()          # await を削除してNoneTypeエラーを解消
+        await ctx.voice_client.disconnect() # 切断にはawaitが必要
+        await ctx.send("再生を停止し、退出しました。")
+    else:
+        await ctx.send("Botはボイスチャンネルにいません。")
 
 bot.run(TOKEN)
