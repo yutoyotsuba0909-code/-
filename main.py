@@ -18,7 +18,7 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 music_queues = {}
 
-# 高速化のための設定
+# 高速化とYouTubeのブロック回避（クライアント偽装）のための設定
 YDL_OPTIONS = {
     'format': 'bestaudio/best',
     'noplaylist': False,
@@ -26,6 +26,7 @@ YDL_OPTIONS = {
     'extract_flat': True,
     'quiet': True,
     'ignoreerrors': True,
+    'extractor_args': {'youtube': {'player_client': ['tv', 'web_safari']}},
 }
 
 YDL_STREAM_OPTIONS = {
@@ -33,6 +34,7 @@ YDL_STREAM_OPTIONS = {
     'noplaylist': True,
     'quiet': True,
     'no_warnings': True,
+    'extractor_args': {'youtube': {'player_client': ['tv', 'web_safari']}},
 }
 
 # FFmpegの切断エラー（終了コード8など）を防ぐためのオプション
@@ -165,7 +167,7 @@ async def mstop(ctx):
     state['queue'].clear()
     state['current'] = None
     if ctx.voice_client:
-        ctx.voice_client.stop()          # await を削除してNoneTypeエラーを解消
+        ctx.voice_client.stop()          # awaitを削除してNoneTypeエラーを解消
         await ctx.voice_client.disconnect() # 切断にはawaitが必要
         await ctx.send("再生を停止し、退出しました。")
     else:
