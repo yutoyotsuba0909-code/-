@@ -18,6 +18,9 @@ intents.voice_states = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 music_queues = {}
 
+# クッキーの絶対パスを指定（/root/cookies.txt）
+COOKIE_PATH = '/root/cookies.txt'
+
 # クッキー対応およびYouTubeのブロック回避のための設定
 YDL_OPTIONS = {
     'format': 'bestaudio/best',
@@ -26,8 +29,8 @@ YDL_OPTIONS = {
     'extract_flat': True,
     'quiet': True,
     'ignoreerrors': True,
-    'cookiefile': 'cookies.txt',  # クッキーファイルの指定
-    'extractor_args': {'youtube': {'player_client': ['web']}},
+    'cookiefile': COOKIE_PATH,
+    'extractor_args': {'youtube': {'player_client': ['default', 'web_embedded']}},
 }
 
 YDL_STREAM_OPTIONS = {
@@ -35,8 +38,8 @@ YDL_STREAM_OPTIONS = {
     'noplaylist': True,
     'quiet': True,
     'no_warnings': True,
-    'cookiefile': 'cookies.txt',  # クッキーファイルの指定
-    'extractor_args': {'youtube': {'player_client': ['web']}},
+    'cookiefile': COOKIE_PATH,
+    'extractor_args': {'youtube': {'player_client': ['default', 'web_embedded']}},
 }
 
 # FFmpegの切断エラー（終了コード8など）を防ぐためのオプション
@@ -84,7 +87,7 @@ async def play_next(guild_id, voice_client, channel):
             def after_handler(e):
                 if e:
                     print(f"Player error: {e}")
-                asyncio.run_coroutine_threadsafe(play_next(guild_id, voice_client, channel), bot.loop)
+                bot.loop.create_task(play_next(guild_id, voice_client, channel))
 
             voice_client.play(source, after=after_handler)
             await channel.send(f"🎶 再生中: **{data.get('title', next_item['title'])}**")
